@@ -51,25 +51,64 @@ async def check_for_updates():
 
 
     if changes:
-        logging.info("Found %d changes. Sending notification to Discord.", len(changes))
+        logging.info("Found %d changes. Preparing to send notification(s) to Discord.", len(changes))
         channel = bot.get_channel(DISCORD_CHANNEL_ID)
-        if isinstance(channel, discord.TextChannel):
+
+        if not channel:
+            logging.error("Could not find the channel with ID %s", DISCORD_CHANNEL_ID)
+            return
+
+        changes_for_current_message = []
+        current_length = 0
+        total_changes = len(changes)
+        message_part = 1
+
+        for change in changes:
+            change_len = len(change)
+
+            if change_len > 1024:
+                if changes_for_current_message:
+                    title = f"🚨 Moodle Course Update (Part {message_part})"
+                    desc = f"Updates before a very long entry ({len(changes_for_current_message)} of {total_changes} total)."
+                    embed = discord.Embed(title=title, description=desc, color=discord.Color.blue())
+                    embed.add_field(name="Changes", value="\n".join(changes_for_current_message), inline=False)
+                    await channel.send(embed=embed)
+                    changes_for_current_message = []
+                    current_length = 0
+                    message_part += 1
+                await channel.send(f"**Long Update Detected (Part {message_part}):**")
+
+                for i in range(0, change_len, 1900):
+                    await channel.send(change[i:i+1900])
+
+                message_part += 1
+                continue
+
+            if current_length + change_len > 1024:
+                title = f"🚨 Moodle Course Update (Part {message_part})"
+                desc = f"Showing {len(changes_for_current_message)} of {total_changes} total updates."
+                embed = discord.Embed(title=title, description=desc, color=discord.Color.blue())
+                embed.add_field(name="Changes", value="\n".join(changes_for_current_message), inline=False)
+                await channel.send(embed=embed)
+                changes_for_current_message = [change]
+                current_length = change_len
+                message_part += 1
+            else:
+                changes_for_current_message.append(f"- {change}")
+                current_length += change_len + 2
+
+        if changes_for_current_message:
+            title = "🚨 Moodle Course Update Detected!" if message_part == 1 else f"🚨 Moodle Course Update (Part {message_part})"
             embed = discord.Embed(
-                title="🚨 Moodle Course Update Detected!",
-                description=f"Found **{len(changes)}** new update(s) in your monitored courses.",
+                title=title,
+                description=f"Found **{total_changes}** new update(s) in your monitored courses.",
                 color=discord.Color.blue(),
                 timestamp=datetime.utcnow()
             )
-            change_text = "\n".join([f"- {change}" for change in changes])
-            if len(change_text) > 4000:
-                 change_text = change_text[:4000] + "\n... (message truncated)"
-
-            embed.add_field(name="Changes", value=change_text, inline=False)
+            embed.add_field(name="Changes", value="\n".join(changes_for_current_message), inline=False)
             embed.set_footer(text="Moodle Monitor Bot")
 
             await channel.send(embed=embed)
-        else:
-            logging.error(f"Could not find a valid TextChannel with ID {DISCORD_CHANNEL_ID}")
     else:
         logging.info("No changes detected since the last check.")
 

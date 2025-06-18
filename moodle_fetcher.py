@@ -268,8 +268,8 @@ def run_check(username, password, target_course_ids):
 
     # --- SAVE AND COMPARE LOGIC ---
     output_dir = "course_data"
+    timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
     os.makedirs(output_dir, exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = os.path.join(output_dir, f"courses_{timestamp}.json")
 
     try:
@@ -282,7 +282,7 @@ def run_check(username, password, target_course_ids):
 
     # --- DIFF CHECKING ---
     try:
-        data_files = sorted([os.path.join(output_dir, f) for f in os.listdir(output_dir) if f.endswith('.json')])
+        data_files = sorted([os.path.join(output_dir, f) for f in os.listdir(output_dir) if f.endswith('.json') and f != os.path.basename(filename)])
     except FileNotFoundError:
         data_files = []
 
