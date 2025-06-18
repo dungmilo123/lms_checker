@@ -238,8 +238,8 @@ class HCMUTMoodleLogin:
 
 def run_check(username, password, target_course_ids):
     """
-    Logs into Moodle, fetches data, saves it, compares with the previous run,
-    and returns a list of changes.
+    Logs into Moodle, fetches data, compares it with the last known state,
+    and saves the new state, returning a list of changes.
     """
     logger.info("--- Starting Moodle check ---")
     moodle = HCMUTMoodleLogin(username, password)
@@ -253,52 +253,48 @@ def run_check(username, password, target_course_ids):
         return []
 
     # Fetch fresh data for target courses
-    all_courses_with_content = []
+    new_data = []
     for course in courses:
         if course['id'] in target_course_ids:
             logger.info("Processing target course: %s (ID: %s)", course['name'], course['id'])
             content = moodle.get_course_content(course)
             course_with_content = course.copy()
             course_with_content['content'] = content
-            all_courses_with_content.append(course_with_content)
+            new_data.append(course_with_content)
 
-    if not all_courses_with_content:
+    if not new_data:
         logger.warning("Could not find any of the target courses (%s) in your enrolled list.", target_course_ids)
         return []
 
     # --- SAVE AND COMPARE LOGIC ---
     output_dir = "course_data"
-    timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
     os.makedirs(output_dir, exist_ok=True)
-    filename = os.path.join(output_dir, f"courses_{timestamp}.json")
-
-    try:
-        with open(filename, 'w', encoding='utf-8') as f:
-            json.dump(all_courses_with_content, f, indent=2, ensure_ascii=False)
-        logger.info("Latest course data saved to '%s'", filename)
-    except IOError as e:
-        logger.error("Error saving file: %s", e)
-        return []
+    state_file = os.path.join(output_dir, "latest_course_data.json")
 
     # --- DIFF CHECKING ---
+    old_data = []
     try:
-        data_files = sorted([os.path.join(output_dir, f) for f in os.listdir(output_dir) if f.endswith('.json') and f != os.path.basename(filename)])
+        with open(state_file, 'r', encoding='utf-8') as f:
+            old_data = json.load(f)
+        logger.info("Successfully loaded previous state from '%s'", state_file)
     except FileNotFoundError:
-        data_files = []
+        logger.info("No previous state file found. This must be the first run.")
+    except (json.JSONDecodeError, IndexError) as e:
+        logger.error("Could not read or parse previous data file '%s'. Treating as first run. Error: %s", state_file, e)
 
-    if len(data_files) < 2:
-        logger.info("Not enough data to compare. Need at least two snapshots. This is the first run.")
-        return [] # Return empty list, no changes to report
-    else:
-        previous_file_path = data_files[-2]
-        logger.info("Comparing new data with the most recent snapshot: '%s'", os.path.basename(previous_file_path))
-        try:
-            with open(previous_file_path, 'r', encoding='utf-8') as f:
-                old_data = json.load(f)
-            new_data = all_courses_with_content
-            changes_found = compare_data(old_data, new_data)
-            return changes_found
-        except (json.JSONDecodeError, FileNotFoundError, IndexError) as e:
-            logger.error("Could not read or parse previous data file. Error: %s", e)
-            return []
+    # Compare old and new data
+    changes_found = compare_data(old_data, new_data)
+
+    # Save the new data as the current state for the next run
+    try:
+        with open(state_file, 'w', encoding='utf-8') as f:
+            json.dump(new_data, f, indent=2, ensure_ascii=False)
+        logger.info("Latest course data saved to '%s' for next check.", state_file)
+    except IOError as e:
+        logger.error("Error saving current state to file: %s", e)
+        # Returning an empty list because we couldn't save the state,
+        # which would cause a flood of notifications on the next run.
+        return []
+
+    return changes_found
 
