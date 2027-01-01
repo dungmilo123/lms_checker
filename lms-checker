@@ -1,0 +1,8 @@
+#!/bin/sh
+# Works from any directory and through symlinks.
+root=$(dirname -- "$(readlink -f -- "$0")")
+python="$root/.venv/bin/python"
+# Without the venv, `check` still runs far enough to queue a failure notice.
+[ -x "$python" ] || python=python3
+# -P keeps the caller's directory off the import path.
+PYTHONPATH="$root" exec "$python" -P -m lms_checker "$@"
