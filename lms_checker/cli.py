@@ -95,6 +95,18 @@ def ack(store, batch):
     return 0
 
 
+def retry_login(store):
+    paused = False
+    if store.path.exists():
+        with store.update() as state:
+            paused = state.pop("rejected_login", None) is not None
+    print(
+        "The next check will try to sign in once." if paused else "Sign-in is not paused.",
+        file=sys.stderr,
+    )
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="lms-checker", description="One-shot checker for the HCMUT Moodle LMS."
@@ -103,6 +115,9 @@ def main(argv=None):
     commands.add_parser("check", help="read the LMS once; exit 0 with news, 10 without")
     commands.add_parser("report", help="print unacknowledged news as JSON; changes nothing")
     commands.add_parser("ack", help="clear one reported batch").add_argument("batch_id")
+    commands.add_parser(
+        "retry-login", help="let the next check submit rejected credentials once more"
+    )
     args = parser.parse_args(argv)
     store = Store()
     try:
@@ -110,6 +125,8 @@ def main(argv=None):
             return check(store)
         if args.command == "report":
             return report(store)
+        if args.command == "retry-login":
+            return retry_login(store)
         return ack(store, args.batch_id)
     except StateCorrupt as error:
         print(f"{error}. The next check repairs it.", file=sys.stderr)

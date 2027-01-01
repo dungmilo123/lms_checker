@@ -10,3 +10,7 @@ class CheckError(Exception):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+class CredentialsRejected(CheckError):
+    """CAS said in clear words that the username or password is wrong."""

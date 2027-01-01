@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from conftest import LOGIN_PAGE, activity, course_page, label
-from lms_checker import checker, cli, vault
+from conftest import LOGIN_PAGE, PASSWORD, activity, cas_form, course_page, label
+from lms_checker import checker, cli, pause, vault
 from lms_checker.state import Store
 
 LAUNCHER = Path(__file__).parent.parent / "lms-checker"
@@ -181,15 +181,118 @@ def test_empty_course_list(app):
     assert app.state()["courses"] == saved
 
 
-def test_site_down_and_rejected_login(app):
+def test_rejected_credentials_are_submitted_once(app):
+    app.baseline()
+    saved = app.state()["courses"]
+    app.lms.password = "changed-at-the-university"
+    app.lms.requests.clear()
+    assert app.check() == 0
+    (news,) = app.report()["items"]
+    assert news["kind"] == "failure" and "retry-login" in news["summary"]
+    app.clear()
+    app.lms.requests.clear()
+    for _ in range(3):
+        assert app.check() == 10
+    assert app.lms.requests == []  # not even the sign-in page is opened
+    assert app.state()["courses"] == saved
+
+
+def test_changed_vault_password_resumes_sign_in(app):
+    app.baseline()
+    app.lms.password = "second-password"
+    app.check()
+    app.clear()
+    app.rbw(password="wrong-again")
+    app.lms.requests.clear()
+    assert app.check() == 0  # a new rejection is told, then paused again
+    assert app.kinds() == ["failure"]
+    app.clear()
+    assert app.check() == 10
+    assert app.lms.logins() == 1
+    app.rbw(password="second-password")
+    assert app.check() == 0
+    assert app.kinds() == ["recovery"]
+    assert "rejected_login" not in app.state()
+    text = app.state_file.read_text()
+    assert "second-password" not in text and "wrong-again" not in text
+
+
+def test_retry_login_allows_one_more_attempt(app):
+    assert app.run("retry-login") == 0
+    assert not app.state_file.exists()
+    app.baseline()
+    app.lms.password = "changed-at-the-university"
+    app.check()
+    app.clear()
+    app.lms.requests.clear()
+    assert app.run("retry-login") == 0
+    assert app.check() == 0  # the answer to the retry is told
+    assert app.kinds() == ["failure"]
+    app.clear()
+    assert app.check() == 10
+    assert app.lms.logins() == 1
+    assert app.run("retry-login") == 0
+    app.lms.password = PASSWORD
+    assert app.check() == 0
+    assert app.kinds() == ["recovery"]
+
+
+def test_pause_survives_a_locked_vault(app):
+    app.baseline()
+    app.lms.password = "changed-at-the-university"
+    app.check()
+    app.rbw(unlocked=False)
+    app.check()
+    app.rbw()
+    app.clear()
+    app.lms.requests.clear()
+    assert app.check() == 0
+    assert [(n["kind"], n["failure"]) for n in app.report()["items"]] == [("recovery", "vault")]
+    assert app.lms.requests == []
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        (200, cas_form()),  # for example an expired form
+        (200, cas_form("This account has been locked.")),
+        (200, "<html><body>Maintenance</body></html>"),
+        (401, cas_form()),
+        (403, "Access Denied"),
+        (503, cas_form("The credentials you provided cannot be determined to be authentic.")),
+    ],
+)
+def test_unclear_refusals_are_retried_every_run(app, refusal):
+    app.baseline()
+    app.lms.password = "changed-at-the-university"
+    app.lms.refusal = refusal
+    app.lms.requests.clear()
+    assert app.check() == 0
+    assert app.kinds() == ["failure"]
+    app.clear()
+    assert app.check() == 10  # told once, but still tried
+    assert app.lms.logins() == 2
+    app.lms.password = PASSWORD
+    assert app.check() == 0
+    assert app.kinds() == ["recovery"]
+
+
+def test_network_error_is_retried_every_run(app):
     app.baseline()
     app.lms.down = True
     assert app.check() == 0
+    app.clear()
+    assert app.check() == 10
     app.lms.down = False
-    app.lms.accept_login = False
-    assert app.check() == 0  # a different failure is told
     assert app.check() == 0
-    assert app.kinds() == ["failure", "failure"]
+    assert app.kinds() == ["recovery"]
+
+
+def test_same_password_gets_a_different_digest_each_time():
+    first, second = pause.remember(("student", PASSWORD)), pause.remember(("student", PASSWORD))
+    assert first["digest"] != second["digest"]
+    assert pause.is_same(first, ("student", PASSWORD))
+    assert not pause.is_same(first, ("other", PASSWORD))
 
 
 def test_locked_vault(app):
@@ -251,6 +354,7 @@ def test_unwritable_state_is_neither_news_nor_no_news(app, monkeypatch):
         raise OSError(28, "No space left on device", "state.json")
     monkeypatch.setattr("lms_checker.state.os.replace", full)
     assert app.check() == 1
+    assert app.lms.logins() == 0  # a rejection could not be remembered
 
 
 def test_damaged_state_is_kept_and_reported(app):
@@ -313,6 +417,8 @@ def test_crash_around_the_save_never_loses_a_change(app, monkeypatch, after_repl
     replace = os.replace
 
     def die(source, target):
+        if '"title": "B"' not in Path(source).read_text():
+            return replace(source, target)  # not the save that holds the change
         if after_replace:
             replace(source, target)
         raise Killed

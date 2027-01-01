@@ -15,6 +15,14 @@ from lms_checker import cli, moodle
 PASSWORD = "synthetic-Passw0rd"
 SESSKEY = "synthKey123"
 TICKET = "ST-synthetic-ticket"
+REJECTED = "The credentials you provided cannot be determined to be authentic."
+
+
+def cas_form(error=""):
+    message = f'<div id="msg" class="errors">{error}</div>' if error else ""
+    return f'<form>{message}<input name="lt" value="x"><input name="password" type="password"></form>'
+
+
 LOGIN_PAGE = '<html><body id="page-login-index" class="notloggedin"><form><input type="password"></form></body></html>'
 
 
@@ -53,7 +61,8 @@ class FakeLMS(BaseAdapter):
             "102": course_page(activity(3, "Lab guide", hidden="")),
         }
         self.events = []
-        self.accept_login = True
+        self.password = PASSWORD  # what the university accepts
+        self.refusal = (200, cas_form(REJECTED))
         self.ajax_login_page = False
         self.down = False
         self.requests = []
@@ -61,6 +70,10 @@ class FakeLMS(BaseAdapter):
 
     def close(self):
         pass
+
+    def logins(self):
+        """How many times credentials were submitted."""
+        return sum(r.method == "POST" and "sso." in r.url for r in self.requests)
 
     def deadline(self, module_id, due, name="Homework", course="101", kind="assign", eventtype="due"):
         self.events.append(
@@ -91,11 +104,10 @@ class FakeLMS(BaseAdapter):
         query = {key: value[0] for key, value in parse_qs(url.query).items()}
         if url.hostname == "sso.hcmut.edu.vn":
             if request.method == "GET":
-                return 200, '<form><input name="lt" value="x"><input name="password"></form>', {}
-            assert parse_qs(request.body)["password"] == [PASSWORD]
-            if self.accept_login:
+                return 200, cas_form(), {}
+            if parse_qs(request.body)["password"] == [self.password]:
                 return 302, "", {"Location": f"https://lms.hcmut.edu.vn/login/index.php?authCAS=CAS&ticket={TICKET}"}
-            return 401, "<form></form>", {}
+            return *self.refusal, {}
         if url.path == "/login/index.php":
             return 302, "", {"Location": "https://lms.hcmut.edu.vn/my/"}
         if url.path == "/my/":
@@ -170,7 +182,7 @@ class App:
         self.config_file.parent.mkdir(parents=True, exist_ok=True)
         self.config_file.write_text(text)
 
-    def rbw(self, unlocked=True, body=None):
+    def rbw(self, unlocked=True, body=None, password=PASSWORD):
         self.bin.mkdir(exist_ok=True)
         script = self.bin / "rbw"
         script.write_text(
@@ -180,7 +192,7 @@ class App:
                 'case "$*" in\n'
                 f"  unlocked) exit {0 if unlocked else 1};;\n"
                 '  "get --field username -- mybk.hcmut.edu.vn") echo student;;\n'
-                f'  "get -- mybk.hcmut.edu.vn") echo "{PASSWORD}";;\n'
+                f'  "get -- mybk.hcmut.edu.vn") echo "{password}";;\n'
                 "  *) exit 1;;\n"
                 "esac\n"
             ))

@@ -4,7 +4,8 @@ import time
 
 from .changes import DAY, apply_courses, apply_deadlines, apply_failures
 from .config import load_config
-from .errors import CheckError
+from .errors import CheckError, CredentialsRejected
+from .pause import is_same, remember
 from .vault import read_credentials
 
 DEADLINE_LOOKBACK = 7 * DAY  # so that a deadline moved into the recent past is still seen
@@ -13,6 +14,7 @@ DEADLINE_LOOKBACK = 7 * DAY  # so that a deadline moved into the recent past is 
 class Reading:
     def __init__(self):
         self.failures = {}
+        self.rejected = None  # set only when CAS rejected the credentials in this run
         self.passed = set()
         self.complete = False
         self.courses = None
@@ -29,6 +31,23 @@ def _attempt(reading, key, action):
         return None
     reading.passed.add(key)
     return result
+
+
+def _login(moodle, config, credentials, rejected, reading):
+    # The salt makes each rejection's code unique: later skips repeat the same code
+    # and stay quiet, while a new rejection is told again.
+    if not (rejected and is_same(rejected, credentials)):
+        try:
+            return moodle.login(*credentials)
+        except CredentialsRejected:
+            rejected = reading.rejected = remember(credentials)
+    raise CheckError(
+        f"rejected_{rejected['salt']}",
+        f"The university sign-in rejected the username or password in vault item "
+        f"'{config.vault_item}'. Sign-in is paused so that repeated attempts do not lock the "
+        "account. Correct the vault item, then run `rbw sync` on the host. To try the same "
+        "credentials once more, run `lms-checker retry-login`.",
+    )
 
 
 def _watched_courses(moodle, config, reading):
@@ -70,7 +89,7 @@ def _course_content(moodle, course, old):
     return content
 
 
-def read_lms(saved_courses, now):
+def read_lms(saved_courses, rejected, now):
     reading = Reading()
     config = _attempt(reading, "config", load_config)
     if config is None:
@@ -82,7 +101,7 @@ def read_lms(saved_courses, now):
     from .moodle import Moodle  # needs third-party packages; a missing one must become a notice
 
     moodle = Moodle()
-    _attempt(reading, "login", lambda: moodle.login(*credentials))
+    _attempt(reading, "login", lambda: _login(moodle, config, credentials, rejected, reading))
     if "login" in reading.failures:
         return reading
     reading.courses = _attempt(
@@ -107,9 +126,17 @@ def read_lms(saved_courses, now):
 
 def run(store):
     now = time.time()
-    reading = read_lms(store.load()["courses"], now)
+    with store.update() as saved:
+        # Save once before signing in. If the state cannot be written, a rejection could not
+        # be remembered either, and every run would submit the same credentials.
+        pass
+    reading = read_lms(saved["courses"], saved.get("rejected_login"), now)
     with store.update() as state:
         known_courses = set(state["courses"])
+        if reading.rejected:
+            state["rejected_login"] = reading.rejected
+        elif "login" in reading.passed:
+            state.pop("rejected_login", None)
         apply_failures(state, reading.failures, None if reading.complete else reading.passed)
         if reading.courses is not None:
             apply_courses(state, reading.courses, reading.contents)

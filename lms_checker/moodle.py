@@ -8,7 +8,7 @@ from urllib.parse import urljoin, urlsplit
 import requests
 from bs4 import BeautifulSoup
 
-from .errors import CheckError
+from .errors import CheckError, CredentialsRejected
 
 LMS_HOST = "lms.hcmut.edu.vn"
 LMS = f"https://{LMS_HOST}"
@@ -16,6 +16,10 @@ CAS_LOGIN = (
     "https://sso.hcmut.edu.vn/cas/login"
     f"?service={LMS}/login/index.php?authCAS=CAS"
 )
+# The university runs CAS 3.5.1. It answers a wrong login with HTTP 200, the same form,
+# and this text in #msg. Other texts (locked account, throttling, outage) are not a rejection.
+CAS_REJECTION = "cannot be determined to be authentic"
+CAS_HEADERS = {"Accept-Language": "en"}  # asks CAS for the English text above
 TIMEOUT = (10, 30)  # seconds to connect, seconds between received bytes
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -74,7 +78,7 @@ class Moodle:
         return soup
 
     def login(self, username, password):
-        page = self._request("GET", CAS_LOGIN, "The sign-in page")
+        page = self._request("GET", CAS_LOGIN, "The sign-in page", headers=CAS_HEADERS)
         form = BeautifulSoup(page.content, "html.parser").find("form")
         if form is None:
             raise CheckError("no_form", "The sign-in page has no login form.")
@@ -86,20 +90,12 @@ class Moodle:
         data.update(
             username=username, password=password, _eventId="submit", submit="Login"
         )
-        try:
-            answer = self._request(
-                "POST", CAS_LOGIN, "The sign-in page", data=data, allow_redirects=False
-            )
-        except CheckError as error:
-            if error.code != "http_401":
-                raise
-            answer = None
-        if answer is None or answer.status_code not in (302, 303):
-            raise CheckError(
-                "rejected",
-                "The sign-in page did not accept the login. "
-                "The password may be wrong, or an extra step is needed.",
-            )
+        answer = self._request(
+            "POST", CAS_LOGIN, "The sign-in page",
+            data=data, headers=CAS_HEADERS, allow_redirects=False,
+        )
+        if answer.status_code not in (302, 303):
+            self._explain_refusal(answer, username, password)
         target = urljoin(CAS_LOGIN, answer.headers.get("Location", ""))
         if urlsplit(target).hostname != LMS_HOST:
             raise CheckError("redirect", "Sign-in did not lead back to the LMS.")
@@ -109,6 +105,20 @@ class Moodle:
         if not match:
             raise CheckError("no_sesskey", "The LMS page after sign-in has no session key.")
         self._sesskey = match.group(1)
+
+    def _explain_refusal(self, answer, username, password):
+        soup = BeautifulSoup(answer.content, "html.parser")
+        error = soup.select_one("#msg.errors")
+        reason = text_of(error) if error else ""
+        if CAS_REJECTION in reason and soup.select_one('input[type="password"]'):
+            raise CredentialsRejected("rejected", "The university sign-in rejected the login.")
+        message = (
+            "The sign-in page did not accept the login and did not clearly say that the "
+            "password is wrong. The next check tries again."
+        )
+        if reason and username not in reason and password not in reason:
+            message += f" It said: {reason[:200]}"
+        raise CheckError("not_accepted", message)
 
     def _ajax(self, method, args, what):
         response = self._request(
